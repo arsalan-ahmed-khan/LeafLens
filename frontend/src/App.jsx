@@ -52,7 +52,7 @@ function App() {
       setResult(null);
 
       const response = await axios.post(
-        "http://127.0.0.1:5000/predict",
+        "https://leaflens-03dc.onrender.com/predict",
         formData
       );
 
