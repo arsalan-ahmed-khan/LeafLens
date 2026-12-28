@@ -9,6 +9,7 @@ import json
 import os
 
 from PIL import Image, UnidentifiedImageError
+from huggingface_hub import hf_hub_download
 
 
 # --------------------------------------------------
@@ -22,18 +23,23 @@ app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
-MODEL_PATH = os.path.join(
-    BASE_DIR, "model", "LeafLens_Final.keras"
-)
-
 MAPPING_PATH = os.path.join(
     BASE_DIR, "model", "class_mapping.json"
+)
+
+# Download trained model from Hugging Face
+MODEL_PATH = hf_hub_download(
+    repo_id="arsalan-ahmed-khan/LeafLens-Model",
+    filename="LeafLens_Final.keras",
+    repo_type="model"
 )
 
 
 # --------------------------------------------------
 # LOAD MODEL AND CLASS MAPPING
 # --------------------------------------------------
+
+print("Loading LeafLens model...")
 
 model = tf.keras.models.load_model(MODEL_PATH)
 
@@ -44,6 +50,8 @@ index_to_class = {
     int(index): class_name
     for class_name, index in class_mapping.items()
 }
+
+print("LeafLens model loaded successfully!")
 
 
 # --------------------------------------------------
@@ -61,7 +69,6 @@ def estimate_visual_impact(image):
 
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
 
-        # Create initial segmentation mask
         mask = np.zeros((height, width), np.uint8)
 
         rect = (
@@ -74,7 +81,6 @@ def estimate_visual_impact(image):
         background_model = np.zeros((1, 65), np.float64)
         foreground_model = np.zeros((1, 65), np.float64)
 
-        # Segment foreground using GrabCut
         cv2.grabCut(
             bgr,
             mask,
@@ -92,7 +98,6 @@ def estimate_visual_impact(image):
             0
         ).astype(np.uint8)
 
-        # Find largest connected foreground component
         count, labels, stats, centroids = (
             cv2.connectedComponentsWithStats(
                 leaf_mask,
@@ -118,7 +123,6 @@ def estimate_visual_impact(image):
         if leaf_pixels < height * width * 0.03:
             raise ValueError("Leaf not detected clearly")
 
-        # Convert image to HSV colour space
         hsv = cv2.cvtColor(
             rgb,
             cv2.COLOR_RGB2HSV
@@ -128,7 +132,6 @@ def estimate_visual_impact(image):
         saturation = hsv[:, :, 1]
         brightness = hsv[:, :, 2]
 
-        # Detect potentially discoloured regions
         discolored = (
             ((hue <= 38) & (saturation >= 45)) |
             ((brightness < 65) & (saturation >= 35))
@@ -144,7 +147,6 @@ def estimate_visual_impact(image):
 
         impact = round(float(impact), 2)
 
-        # Experimental categories
         if impact < 5:
             label = "Low"
             description = "Limited visible discoloration detected."
@@ -213,7 +215,6 @@ def predict():
         }), 400
 
     try:
-        # Validate uploaded image
         image = Image.open(image_file)
         image.verify()
 
@@ -221,10 +222,7 @@ def predict():
 
         image = Image.open(image_file).convert("RGB")
 
-        # ------------------------------------------
         # MODEL PREPROCESSING
-        # ------------------------------------------
-
         model_image = image.resize((224, 224))
 
         image_array = np.array(
@@ -242,10 +240,7 @@ def predict():
             axis=0
         )
 
-        # ------------------------------------------
         # MODEL PREDICTION
-        # ------------------------------------------
-
         predictions = model.predict(
             image_array,
             verbose=0
@@ -271,29 +266,16 @@ def predict():
             })
 
         predicted_class = top_predictions[0]["disease"]
-
         confidence = top_predictions[0]["confidence"]
 
-        # ------------------------------------------
-        # VISUAL IMPACT ESTIMATION
-        # ------------------------------------------
-
+        # VISUAL IMPACT
         visual_impact = estimate_visual_impact(image)
 
-        # ------------------------------------------
-        # FINAL RESPONSE
-        # ------------------------------------------
-
         return jsonify({
-
             "predicted_disease": predicted_class,
-
             "confidence": confidence,
-
             "top_predictions": top_predictions,
-
             "visual_impact": visual_impact
-
         }), 200
 
     except (UnidentifiedImageError, OSError, ValueError):
@@ -318,7 +300,7 @@ def predict():
 if __name__ == "__main__":
 
     app.run(
-        host="127.0.0.1",
-        port=5000,
-        debug=True
+        host="0.0.0.0",
+        port=int(os.environ.get("PORT", 5000)),
+        debug=False
     )
