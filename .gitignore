@@ -1,0 +1,28 @@
+
+# Python
+__pycache__/
+*.py[cod]
+*.log
+venv/
+.venv/
+env/
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# TensorFlow model - keep model out of Git
+*.keras
+*.h5
+*.weights.h5
+
+# Frontend dependencies
+node_modules/
+dist/
+
+# Build and editor files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
