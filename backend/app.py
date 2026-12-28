@@ -1,15 +1,22 @@
 
+import os
+
+# Limit CPU thread usage before importing TensorFlow
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
+os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["TF_ENABLE_ONEDNN_OPTS"] = "0"
+
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
 import tensorflow as tf
 import numpy as np
-import cv2
 import json
-import os
 
-from PIL import Image, UnidentifiedImageError
-from huggingface_hub import hf_hub_download
+from PIL import Image, ImageOps, UnidentifiedImageError
+from io import BytesIO
 
 
 # --------------------------------------------------
@@ -19,29 +26,37 @@ from huggingface_hub import hf_hub_download
 app = Flask(__name__)
 CORS(app)
 
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+MODEL_PATH = os.path.join(
+    BASE_DIR, "model", "LeafLens_Final.keras"
+)
 
 MAPPING_PATH = os.path.join(
     BASE_DIR, "model", "class_mapping.json"
 )
 
-# Download trained model from Hugging Face
-MODEL_PATH = hf_hub_download(
-    repo_id="arsalan-ahmed-khan/LeafLens-Model",
-    filename="LeafLens_Final.keras",
-    repo_type="model"
-)
+
+# --------------------------------------------------
+# TENSORFLOW CONFIGURATION
+# --------------------------------------------------
+
+tf.config.threading.set_intra_op_parallelism_threads(1)
+tf.config.threading.set_inter_op_parallelism_threads(1)
 
 
 # --------------------------------------------------
-# LOAD MODEL AND CLASS MAPPING
+# LOAD MODEL
 # --------------------------------------------------
 
 print("Loading LeafLens model...")
 
-model = tf.keras.models.load_model(MODEL_PATH)
+model = tf.keras.models.load_model(
+    MODEL_PATH,
+    compile=False
+)
 
 with open(MAPPING_PATH, "r") as file:
     class_mapping = json.load(file)
@@ -55,97 +70,67 @@ print("LeafLens model loaded successfully!")
 
 
 # --------------------------------------------------
-# VISUAL IMPACT ESTIMATION
+# LIGHTWEIGHT VISUAL IMPACT ESTIMATION
 # --------------------------------------------------
 
 def estimate_visual_impact(image):
 
     try:
-        rgb = np.array(image.convert("RGB"))
-        height, width = rgb.shape[:2]
+        # Resize image to reduce memory consumption
+        small_image = image.copy()
+        small_image.thumbnail((256, 256))
 
-        if height < 50 or width < 50:
-            raise ValueError("Image resolution is too low")
-
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-
-        mask = np.zeros((height, width), np.uint8)
-
-        rect = (
-            int(width * 0.03),
-            int(height * 0.03),
-            int(width * 0.94),
-            int(height * 0.94)
+        rgb = np.asarray(
+            small_image.convert("RGB"),
+            dtype=np.uint8
         )
 
-        background_model = np.zeros((1, 65), np.float64)
-        foreground_model = np.zeros((1, 65), np.float64)
-
-        cv2.grabCut(
-            bgr,
-            mask,
-            rect,
-            background_model,
-            foreground_model,
-            5,
-            cv2.GC_INIT_WITH_RECT
-        )
-
-        leaf_mask = np.where(
-            (mask == cv2.GC_FGD) |
-            (mask == cv2.GC_PR_FGD),
-            255,
-            0
-        ).astype(np.uint8)
-
-        count, labels, stats, centroids = (
-            cv2.connectedComponentsWithStats(
-                leaf_mask,
-                connectivity=8
-            )
-        )
-
-        if count <= 1:
-            raise ValueError("Leaf segmentation failed")
-
-        largest_component = (
-            1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])
-        )
-
-        leaf_mask = np.where(
-            labels == largest_component,
-            255,
-            0
-        ).astype(np.uint8)
-
-        leaf_pixels = np.sum(leaf_mask > 0)
-
-        if leaf_pixels < height * width * 0.03:
-            raise ValueError("Leaf not detected clearly")
-
-        hsv = cv2.cvtColor(
-            rgb,
-            cv2.COLOR_RGB2HSV
+        hsv = np.asarray(
+            small_image.convert("HSV"),
+            dtype=np.uint8
         )
 
         hue = hsv[:, :, 0]
         saturation = hsv[:, :, 1]
         brightness = hsv[:, :, 2]
 
-        discolored = (
-            ((hue <= 38) & (saturation >= 45)) |
-            ((brightness < 65) & (saturation >= 35))
+        # Approximate leaf pixels using green,
+        # yellow and brown colour regions
+        leaf_mask = (
+            (hue >= 25) &
+            (hue <= 120) &
+            (saturation >= 35) &
+            (brightness >= 25)
         )
 
-        affected_pixels = np.sum(
-            discolored & (leaf_mask > 0)
+        leaf_pixels = int(np.sum(leaf_mask))
+
+        if leaf_pixels < 100:
+            return {
+                "available": False,
+                "message": "Unable to estimate visible leaf impact reliably."
+            }
+
+        # Approximate discoloured regions
+        affected_mask = (
+            (
+                (hue <= 38) &
+                (saturation >= 45)
+            ) |
+            (
+                (brightness < 65) &
+                (saturation >= 35)
+            )
         )
 
-        impact = (
-            affected_pixels / leaf_pixels
-        ) * 100
+        affected_pixels = int(
+            np.sum(affected_mask & leaf_mask)
+        )
 
-        impact = round(float(impact), 2)
+        impact = round(
+            (affected_pixels / leaf_pixels) * 100,
+            2
+        )
 
         if impact < 5:
             label = "Low"
@@ -165,7 +150,7 @@ def estimate_visual_impact(image):
             "affected_area_percent": impact,
             "description": description,
             "message": (
-                "Experimental segmentation-based colour estimate. "
+                "Experimental colour-based estimate. "
                 "Not a validated disease severity measurement."
             )
         }
@@ -176,9 +161,7 @@ def estimate_visual_impact(image):
 
         return {
             "available": False,
-            "message": (
-                "Unable to estimate visible leaf impact reliably."
-            )
+            "message": "Unable to estimate visible leaf impact reliably."
         }
 
 
@@ -196,7 +179,7 @@ def home():
 
 
 # --------------------------------------------------
-# DISEASE PREDICTION ROUTE
+# PREDICTION ROUTE
 # --------------------------------------------------
 
 @app.route("/predict", methods=["POST"])
@@ -215,17 +198,27 @@ def predict():
         }), 400
 
     try:
-        image = Image.open(image_file)
+        image_bytes = image_file.read()
+
+        if not image_bytes:
+            return jsonify({
+                "error": "Empty image uploaded"
+            }), 400
+
+        # Validate and load image
+        image = Image.open(BytesIO(image_bytes))
         image.verify()
 
-        image_file.seek(0)
+        image = Image.open(BytesIO(image_bytes))
+        image = ImageOps.exif_transpose(image).convert("RGB")
 
-        image = Image.open(image_file).convert("RGB")
-
+        # ------------------------------------------
         # MODEL PREPROCESSING
+        # ------------------------------------------
+
         model_image = image.resize((224, 224))
 
-        image_array = np.array(
+        image_array = np.asarray(
             model_image,
             dtype=np.float32
         )
@@ -240,7 +233,10 @@ def predict():
             axis=0
         )
 
+        # ------------------------------------------
         # MODEL PREDICTION
+        # ------------------------------------------
+
         predictions = model.predict(
             image_array,
             verbose=0
@@ -268,8 +264,15 @@ def predict():
         predicted_class = top_predictions[0]["disease"]
         confidence = top_predictions[0]["confidence"]
 
+        # ------------------------------------------
         # VISUAL IMPACT
+        # ------------------------------------------
+
         visual_impact = estimate_visual_impact(image)
+
+        # ------------------------------------------
+        # RESPONSE
+        # ------------------------------------------
 
         return jsonify({
             "predicted_disease": predicted_class,
@@ -294,13 +297,25 @@ def predict():
 
 
 # --------------------------------------------------
-# RUN SERVER
+# FILE SIZE ERROR HANDLER
+# --------------------------------------------------
+
+@app.errorhandler(413)
+def file_too_large(error):
+
+    return jsonify({
+        "error": "Image size must be below 10 MB."
+    }), 413
+
+
+# --------------------------------------------------
+# LOCAL DEVELOPMENT
 # --------------------------------------------------
 
 if __name__ == "__main__":
 
     app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", 5000)),
+        host="127.0.0.1",
+        port=5000,
         debug=False
     )
