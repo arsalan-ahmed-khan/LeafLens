@@ -3,5 +3,5 @@ flask-cors
 numpy
 pillow
 opencv-python-headless
-tflite-runtime
+ai-edge-litert==2.5.0
 gunicorn
